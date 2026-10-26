@@ -28,8 +28,9 @@ from App.core.exceptions import (
     UserNotFoundError,
     DomainError,
     RateLimitError,
-       MFARequiredError,          # ← NEW
-    InvalidMFACodeError,    
+    MFARequiredError,
+    InvalidMFACodeError,
+    InfrastructureError,
 )
 from App.services.auth_service import AuthService
 from App.api.dependencies.auth import (
@@ -146,6 +147,13 @@ async def login(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Authentication service is temporarily unavailable. Please try again later.",
         )
+    except InfrastructureError as e:
+        logger.exception(f"[{req_id}] Login infrastructure error: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication service is temporarily unavailable. Please try again later.",
+            headers={"Retry-After": "30"},
+        )
     except SQLAlchemyError:
         logger.exception(f"[{req_id}] Login DB error")
         raise HTTPException(
@@ -192,6 +200,13 @@ async def signup(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Email already registered",
+        )
+    except InfrastructureError as e:
+        logger.exception(f"[{req_id}] Signup infrastructure error: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Service temporarily unavailable",
+            headers={"Retry-After": "30"},
         )
     except SQLAlchemyError:
         logger.exception(f"[{req_id}] Signup DB error")

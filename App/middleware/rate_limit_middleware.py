@@ -188,9 +188,9 @@ class GlobalRateLimitMiddleware(BaseHTTPMiddleware):
     def _is_exempt(self, path: str) -> bool:
         return any(path == p or path.startswith(p + "/") for p in self.EXEMPT_PATHS)
 
-    def _get_limit(self, method: str, path: str) -> Tuple[int, int]:
+    def _get_limit(self, method: str, path: str) -> Tuple[int, int, str]:
         """Longest-prefix match against PER_ENDPOINT. Falls back to default."""
-        best: Optional[Tuple[int, int]] = None
+        best: Optional[Tuple[int, int, str]] = None
         best_len = -1
 
         for key, (count, window) in self.endpoint_limits.items():
@@ -200,10 +200,10 @@ class GlobalRateLimitMiddleware(BaseHTTPMiddleware):
             if not path.startswith(k_path):
                 continue
             if len(k_path) > best_len:
-                best = (count, window)
+                best = (count, window, k_path)
                 best_len = len(k_path)
 
-        return best if best else (self.default_count, self.default_window)
+        return best if best else (self.default_count, self.default_window, "default")
 
     def _client_ip(self, request: Request) -> str:
         """
@@ -223,22 +223,29 @@ class GlobalRateLimitMiddleware(BaseHTTPMiddleware):
 
         # 2. Determine limit
         method = request.method.upper()
-        limit, window = self._get_limit(method, path)
+        limit, window, matched_route = self._get_limit(method, path)
 
-        # 3. Build Redis key
+        # 3. Build Redis keys (both route-template bucket and global-IP bucket)
         client_ip = self._client_ip(request)
         bucket = int(time.time() // window)
-        key = f"rl:{client_ip}:{method}:{path}:{bucket}"
+        key = f"rl:{client_ip}:{method}:{matched_route}:{bucket}"
 
-        # 4. Redis check — INCR + EXPIRE in one pipeline so the key cannot
+        global_window = self.default_window
+        global_bucket = int(time.time() // global_window)
+        global_key = f"rl:global:{client_ip}:{global_bucket}"
+
+        # 4. Redis check — INCR + EXPIRE in one pipeline so keys cannot
         #    be left without a TTL if the process dies between calls.
         try:
             c = await redis_client.ensure_connected()
             pipe = c.pipeline()
             pipe.incr(key)
             pipe.expire(key, window + 1)
+            pipe.incr(global_key)
+            pipe.expire(global_key, global_window + 1)
             results = await pipe.execute()
             count = int(results[0])
+            global_count = int(results[2])
 
         except Exception as e:
             # Redis down → FAIL OPEN. Never block traffic on limiter failure.
@@ -251,10 +258,26 @@ class GlobalRateLimitMiddleware(BaseHTTPMiddleware):
         retry_after = max(1, reset_at - int(time.time()))
 
         # 6. Over limit → 429
-        if count > limit:
+        if count > limit or global_count > self.default_count:
+            effective_limit = limit if count > limit else self.default_count
+            effective_count = count if count > limit else global_count
             logger.warning(
                 f"Rate limit exceeded: ip={client_ip} method={method} "
-                f"path={path} count={count}/{limit}"
+                f"route={matched_route} count={effective_count}/{effective_limit}"
+            )
+            return JSONResponse(
+                status_code=429,
+                headers={
+                    "X-RateLimit-Limit": str(effective_limit),
+                    "X-RateLimit-Remaining": "0",
+                    "X-RateLimit-Reset": str(reset_at),
+                    "Retry-After": str(retry_after),
+                },
+                content={
+                    "error": "rate_limit_exceeded",
+                    "message": f"Too many requests. Limit: {effective_limit} per {window}s.",
+                    "retry_after": retry_after,
+                },
             )
             return JSONResponse(
                 status_code=429,

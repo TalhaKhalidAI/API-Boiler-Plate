@@ -68,6 +68,11 @@ async def send_otp(
         logger.info(f"OTP requested for unknown/inactive email or username: {payload.email}")
         return generic
 
+    from App.store.otp_store import check_and_set_cooldown
+    allowed = await check_and_set_cooldown(user.email, cooldown_seconds=60)
+    if not allowed:
+        return generic
+
     background_tasks.add_task(
         send_otp_via_email,
         to=user.email,

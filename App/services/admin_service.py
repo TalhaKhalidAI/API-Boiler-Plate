@@ -3,15 +3,32 @@ import json
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from App.api.dependencies.auth import create_short_live_token, get_password_hash, verify_password
+from App.api.dependencies.auth import (
+    create_short_live_token,
+    get_password_hash,
+    verify_password,
+    validate_password_strength,
+)
 from App.core.RedisConnector import redis_client
-from App.core.exceptions import DomainError, UserNotFoundError,AccountAlreadyDisabledError,PasswordRequiredError,IncorrectPasswordError,PermissionDeniedError,ValidationError,DuplicateEmailError
+from App.core.exceptions import (
+    DomainError,
+    UserNotFoundError,
+    AccountAlreadyDisabledError,
+    PasswordRequiredError,
+    IncorrectPasswordError,
+    PermissionDeniedError,
+    ValidationError,
+    DuplicateEmailError,
+    InfrastructureError,
+    MFARequiredError,
+    InvalidMFACodeError,
+)
 from App.models.Permissions import Permission
 from App.repository.UserRepository import UserRepository
 from App.core.LoggingInit import get_core_logger
-from App.core.exceptions import InfrastructureError,MFARequiredError,InvalidMFACodeError
 from App.services.mfa_service import MFAService
 from App.schemas.otp_purposes import OTPPurpose
+from App.store import token_store
 logger=get_core_logger(__name__)
 
 class AdminService:
@@ -94,8 +111,7 @@ class AdminService:
                 raise DuplicateEmailError("Email already in use")
 
         if "password" in update_dict:
-            update_dict["password_hash"] = get_password_hash(update_dict["password"])
-            del update_dict["password"]
+            raise ValidationError("Password cannot be updated via update_account. Use /account/password/{id}.")
 
         updated_user = await repo.update(user_id, update_dict)
         return updated_user
@@ -245,6 +261,9 @@ class AdminService:
             success = await repo.full_restore(user_id)
             if not success:
                 raise DomainError("Failed to enable account with SLT token")
+            slt_jti = current_user.get("jti")
+            if slt_jti:
+                await token_store.blocklist_access(slt_jti, ttl=120)
             return {
                 "status": "success",
                 "message": f"Account {user_id} enabled via SLT token",
@@ -467,6 +486,9 @@ class AdminService:
                 success = await repo.restore_disable(user_id)
             if not success:
                 raise DomainError("Failed to restore account with SLT token")
+            slt_jti = current_user.get("jti")
+            if slt_jti:
+                await token_store.blocklist_access(slt_jti, ttl=120)
             return {
                 "status": "success",
                 "message": f"Account {user_id} restored via SLT token",
@@ -520,6 +542,9 @@ class AdminService:
         has_admin_any = cur_perms.get("admin.anyuser.password.update", False)
         has_user_update = cur_perms.get("user.update.password", False)
 
+        if not validate_password_strength(new_password):
+            raise ValidationError("Password does not meet complexity requirements")
+
         target_user = await repo.get_by_id(user_id)
         if not target_user:
             raise UserNotFoundError(f"User {user_id} not found")
@@ -530,9 +555,6 @@ class AdminService:
         can_update_self = has_user_update and is_self_update
 
         # ── SLT path: SKIP step-up MFA ─────────────────────────────────
-        # The SLT holder is here because they lost access. Requiring MFA
-        # would defeat the recovery purpose. SLT is already single-use,
-        # 2-minute, and admin-issued.
         if is_slt_token:
             if current_user.get("token_purpose") != "password_restore":
                 raise PermissionDeniedError("SLT token is not valid for password reset")
@@ -544,6 +566,19 @@ class AdminService:
             success = await repo.update_password_hash(user_id, new_hash)
             if not success:
                 raise DomainError("Failed to update password with SLT token")
+
+            # Burn SLT so it cannot be replayed
+            slt_jti = current_user.get("jti")
+            if slt_jti:
+                await token_store.blocklist_access(slt_jti, ttl=120)
+
+            # Revoke all refresh families and active sessions
+            families = await token_store.get_user_families(user_id)
+            for f in families:
+                await token_store.revoke_family(f, user_id=user_id)
+            await token_store.clear_user_families(user_id)
+            await token_store.set_user_revocation_cutoff(user_id)
+
             return {
                 "status": "success",
                 "message": f"Password updated via SLT token for user {user_id}",
@@ -553,19 +588,11 @@ class AdminService:
             }
 
         # ── Step-up MFA — ACTOR'S OWN MFA ──────────────────────────────
-        # The person performing the action proves themselves with THEIR
-        # own secret from the DB — NOT the target's secret.
-        #
-        #   - Regular user updating self      → their own OTP
-        #   - Admin updating someone else     → admin's own OTP
-        #   - Delegated user updating someone → delegated user's own OTP
-        #
-        # Target's MFA is never checked — they're not the one acting.
         actor = await repo.get_by_id(cur_id)
         if actor and actor.mfa_enabled:
             if not otp:
                 raise MFARequiredError(method=actor.mfa_method or "totp")
- 
+
             ok = await MFAService(self.db).verify_code_for_actor(actor, otp, purpose=OTPPurpose.UPDATE_PASSWORD.value)
             if not ok:
                 logger.warning(
@@ -580,6 +607,13 @@ class AdminService:
             success = await repo.update_password_hash(user_id, new_hash)
             if not success:
                 raise DomainError("Failed to update password")
+
+            families = await token_store.get_user_families(user_id)
+            for f in families:
+                await token_store.revoke_family(f, user_id=user_id)
+            await token_store.clear_user_families(user_id)
+            await token_store.set_user_revocation_cutoff(user_id)
+
             updated_by = "Admin" if is_admin else "User with admin permission"
             return {
                 "status": "success",
@@ -599,6 +633,13 @@ class AdminService:
             success = await repo.update_password_hash(user_id, new_hash)
             if not success:
                 raise DomainError("Failed to update your password")
+
+            families = await token_store.get_user_families(user_id)
+            for f in families:
+                await token_store.revoke_family(f, user_id=user_id)
+            await token_store.clear_user_families(user_id)
+            await token_store.set_user_revocation_cutoff(user_id)
+
             return {
                 "status": "success",
                 "message": "Your password has been updated successfully",

@@ -12,12 +12,37 @@ from App.core.LoggingInit import get_core_logger
 logger = get_core_logger(__name__)
 
 
+def mask_email(email: str) -> str:
+    """Mask email for privacy in logs (e.g. j***n@example.com)."""
+    if not email or "@" not in email:
+        return "***"
+    local, domain = email.split("@", 1)
+    if len(local) <= 2:
+        masked_local = local[0] + "*"
+    else:
+        masked_local = local[0] + "*" * (len(local) - 2) + local[-1]
+    return f"{masked_local}@{domain}"
+
+
 def _key(email: str, purpose: str) -> str:
     return f"email_otp:{purpose}:{email.lower()}"
 
 
 def _attempts_key(email: str, purpose: str) -> str:
     return f"email_otp_attempts:{purpose}:{email.lower()}"
+
+
+def _cooldown_key(email: str) -> str:
+    return f"email_otp_cooldown:{email.lower()}"
+
+
+async def check_and_set_cooldown(email: str, cooldown_seconds: int = 60) -> bool:
+    """
+    Check and set a dispatch cooldown to prevent email flooding.
+    Returns True if allowed (cooldown acquired), False if on cooldown.
+    """
+    c = await redis_client.ensure_connected()
+    return bool(await c.set(_cooldown_key(email), "1", ex=cooldown_seconds, nx=True))
 
 
 async def create_otp(email: str, purpose: str) -> str:
@@ -30,37 +55,64 @@ async def create_otp(email: str, purpose: str) -> str:
         ex=settings.EMAIL_OTP_TTL_SECONDS,
     )
     await c.delete(_attempts_key(email, purpose))
-    logger.info(f"Email OTP created for {email} purpose={purpose}")
+    logger.info(f"Email OTP created for {mask_email(email)} purpose={purpose}")
     return otp
+
+
+VERIFY_LUA = """
+local stored = redis.call('GET', KEYS[1])
+if not stored then
+    return -1
+end
+local attempts = redis.call('INCR', KEYS[2])
+if attempts == 1 then
+    redis.call('EXPIRE', KEYS[2], tonumber(ARGV[2]))
+end
+if attempts > tonumber(ARGV[3]) then
+    redis.call('DEL', KEYS[1])
+    return -2
+end
+if stored == ARGV[1] then
+    redis.call('DEL', KEYS[1])
+    redis.call('DEL', KEYS[2])
+    return 1
+else
+    return 0
+end
+"""
 
 
 async def verify_otp(email: str, purpose: str, code: str) -> bool:
     """
-    Verify and consume on success. Bumps attempt counter on failure.
+    Atomically verify and consume on success. Bumps attempt counter on failure.
     Returns True only for a correct code that hasn't hit the attempt cap.
     """
     c = await redis_client.ensure_connected()
-
-    # Attempt limit
+    otp_key = _key(email, purpose)
     attempts_key = _attempts_key(email, purpose)
-    attempts = await c.incr(attempts_key)
-    if attempts == 1:
-        await c.expire(attempts_key, settings.EMAIL_OTP_TTL_SECONDS)
 
-    if attempts > settings.EMAIL_OTP_MAX_ATTEMPTS:
-        logger.warning(f"Email OTP max attempts exceeded: {email} purpose={purpose}")
-        await c.delete(_key(email, purpose))
-        return False
-
-    stored = await c.get(_key(email, purpose))
-    if not stored:
-        return False
-
-    if not secrets.compare_digest(stored, code):
-        return False
-
-    # Success — consume
-    await c.delete(_key(email, purpose))
-    await c.delete(attempts_key)
-    logger.info(f"Email OTP verified: {email} purpose={purpose}")
-    return True
+    try:
+        res = await c.eval(
+            VERIFY_LUA,
+            2,
+            otp_key,
+            attempts_key,
+            code,
+            str(settings.EMAIL_OTP_TTL_SECONDS),
+            str(settings.EMAIL_OTP_MAX_ATTEMPTS),
+        )
+        # res: 1 = success, 0 = wrong code, -1 = expired/not found, -2 = max attempts
+        if res == 1:
+            logger.info(f"Email OTP verified: {mask_email(email)} purpose={purpose}")
+            return True
+        elif res == -2:
+            logger.warning(f"Email OTP max attempts exceeded: {mask_email(email)} purpose={purpose}")
+            return False
+        else:
+            return False
+    except Exception:
+        # Fallback if eval unsupported: safe getdel
+        stored = await c.getdel(otp_key)
+        if not stored:
+            return False
+        return secrets.compare_digest(stored, code)

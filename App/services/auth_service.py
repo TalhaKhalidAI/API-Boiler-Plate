@@ -48,13 +48,13 @@ class AuthService:
           - "totp"  → pyotp against stored secret
           - "email" → Redis OTP from /auth/email_otp/send with purpose='login_2fa'
         """
-        # ── Rate limit ──────────────────────────────────────────────
+        # ── Rate limit check ────────────────────────────────────────
         try:
             allowed = await token_store.check_login_rate(
                 identifier=username,
                 ip=ip,
-                max_attempts=settings.MAX_LOGIN_ATTEMPTS or 4,
-                window=settings.REFRESH_TOKEN_TTL_SECONDS or 300,
+                max_attempts=settings.MAX_LOGIN_ATTEMPTS or 5,
+                window=300,
             )
         except (RedisError, RuntimeError) as exc:
             raise InfrastructureError("Redis unavailable during login") from exc
@@ -65,31 +65,43 @@ class AuthService:
         # ── Password verification ───────────────────────────────────
         user = await authenticate_user(username, password, self.db)
         if not user:
+            try:
+                await token_store.record_login_failure(username, ip, window=300)
+            except Exception:
+                pass
             return None
 
         # ── MFA gate ────────────────────────────────────────────────
-        if settings.ENABLE_MFA:
-            repo = UserRepository(self.db)
-            full_user = await repo.get_by_id(user["id"])
+        repo = UserRepository(self.db)
+        full_user = await repo.get_by_id(user["id"])
 
-            if full_user and full_user.mfa_enabled:
-                method = full_user.mfa_method or "totp"
+        # Enforce MFA for any user enrolled in MFA
+        if full_user and full_user.mfa_enabled:
+            method = full_user.mfa_method or "totp"
 
-                if not mfa_code:
-                    raise MFARequiredError(method=method)
+            if not mfa_code:
+                raise MFARequiredError(method=method)
 
-                # MFAService handles both "totp" and "email" internally.
-                
-                ok = await MFAService(self.db).verify_for_login(full_user, mfa_code)
-                if not ok:
-                    logger.warning(
-                        f"MFA verification failed for user {user['id']} method={method}"
-                    )
-                    raise InvalidMFACodeError()
-
-                logger.info(
-                    f"MFA verified for user {user['id']} method={method}"
+            ok = await MFAService(self.db).verify_for_login(full_user, mfa_code)
+            if not ok:
+                try:
+                    await token_store.record_login_failure(username, ip, window=300)
+                except Exception:
+                    pass
+                logger.warning(
+                    f"MFA verification failed for user {user['id']} method={method}"
                 )
+                raise InvalidMFACodeError()
+
+            logger.info(
+                f"MFA verified for user {user['id']} method={method}"
+            )
+
+        # Successful login -- reset failed attempt counters
+        try:
+            await token_store.reset_login_attempts(username, ip)
+        except Exception:
+            pass
 
         # ── Issue tokens (no MFA or MFA passed) ─────────────────────
         return await self.issue_tokens_for_user(
@@ -255,8 +267,7 @@ class AuthService:
                 )
             # Clear the tracking set itself
             await token_store.clear_user_families(user_id)
-
-          
+            await token_store.set_user_revocation_cutoff(user_id)
             return len(families)
         except (RedisError, RuntimeError) as exc:
             raise InfrastructureError("Redis unavailable during logout-everywhere") from exc

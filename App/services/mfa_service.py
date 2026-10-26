@@ -129,6 +129,9 @@ class MFAService:
         Confirm enrollment by verifying the code the user provided.
         Persists mfa_enabled + mfa_method (+ secret for TOTP) on success.
         """
+        if user.mfa_enabled:
+            raise ValidationError("MFA is already enabled. Please disable your current factor before enrolling a new one.")
+
         from App.core.RedisConnector import redis_client
 
         if method == "totp":

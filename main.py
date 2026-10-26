@@ -195,15 +195,27 @@ async def db_operational_handler(request: Request, exc: OperationalError):
 @app.exception_handler(SQLAlchemyError)
 async def db_error_handler(request: Request, exc: SQLAlchemyError):
     req_id = getattr(request.state, "request_id", "-")
-    logger.exception(f"[{req_id}] DB error")
-    await engage_auto_kill() 
+    logger.exception(f"[{req_id}] DB error: {exc}")
+    is_disconnect = getattr(exc, "connection_invalidated", False)
+    if isinstance(exc, OperationalError) or is_disconnect:
+        await engage_auto_kill()
+        return JSONResponse(
+            status_code=503,
+            headers={"Retry-After": "30"},
+            content={
+                "error": "database_unavailable",
+                "message": "Database is temporarily unavailable. Please try again.",
+                "status": 503,
+                "request_id": req_id,
+            },
+        )
+
     return JSONResponse(
-        status_code=503,
-        headers={"Retry-After": "30"},
+        status_code=400,
         content={
             "error": "database_error",
-            "message": "Database error. Please try again.",
-            "status": 503,
+            "message": "Invalid database operation.",
+            "status": 400,
             "request_id": req_id,
         },
     )
