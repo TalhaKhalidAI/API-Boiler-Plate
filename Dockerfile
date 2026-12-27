@@ -28,7 +28,12 @@ ENV ENVIRONMENT=production \
     PYTHONUNBUFFERED=1 \
     LOG_PATH=/app/logs
 
-RUN mkdir -p /app/logs
+RUN groupadd -g 1001 appgroup && \
+    useradd -u 1001 -g appgroup -s /bin/bash -m appuser && \
+    mkdir -p /app/logs && \
+    chown -R appuser:appgroup /app
+
+USER appuser
 
 EXPOSE 8000
 

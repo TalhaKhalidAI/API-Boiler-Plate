@@ -11,11 +11,14 @@ services:
       - DATABASE_USER=postgres
       - DATABASE_PASSWORD=${DATABASE_PASSWORD}
       - DATABASE_NAME=myapp_db
-      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-*}
+      - REDIS_URL=redis://redis:6379/0
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost:3000}
       - KILL_SWITCH_ENABLED=${KILL_SWITCH_ENABLED:-false}
       - RATE_LIMIT_DEFAULT=${RATE_LIMIT_DEFAULT:-100/minute}
     depends_on:
       db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     volumes:
       - ./logs:/app/logs
@@ -33,6 +36,17 @@ services:
       retries: 5
     volumes:
       - postgres_data:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    restart: always
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
 volumes:
   postgres_data:

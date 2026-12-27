@@ -43,6 +43,9 @@ from App.middleware.gzip_request_middleware import GZipRequestMiddleware
 from App.middleware.gzip_response_middleware import GZipResponseMiddleware
 from redis.exceptions import RedisError
 from App.middleware.kill_switch_middleware import  engage_auto_kill
+import uvicorn
+from App.middleware.idempotency_middleware import IdempotencyMiddleware
+
 logger = get_core_logger(__name__)
 
 
@@ -192,15 +195,27 @@ async def db_operational_handler(request: Request, exc: OperationalError):
 @app.exception_handler(SQLAlchemyError)
 async def db_error_handler(request: Request, exc: SQLAlchemyError):
     req_id = getattr(request.state, "request_id", "-")
-    logger.exception(f"[{req_id}] DB error")
-    await engage_auto_kill() 
+    logger.exception(f"[{req_id}] DB error: {exc}")
+    is_disconnect = getattr(exc, "connection_invalidated", False)
+    if isinstance(exc, OperationalError) or is_disconnect:
+        await engage_auto_kill()
+        return JSONResponse(
+            status_code=503,
+            headers={"Retry-After": "30"},
+            content={
+                "error": "database_unavailable",
+                "message": "Database is temporarily unavailable. Please try again.",
+                "status": 503,
+                "request_id": req_id,
+            },
+        )
+
     return JSONResponse(
-        status_code=503,
-        headers={"Retry-After": "30"},
+        status_code=400,
         content={
             "error": "database_error",
-            "message": "Database error. Please try again.",
-            "status": 503,
+            "message": "Invalid database operation.",
+            "status": 400,
             "request_id": req_id,
         },
     )
@@ -375,14 +390,14 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
 if settings.ENABLE_GZIP:
     app.add_middleware(GZipResponseMiddleware)
     app.add_middleware(GZipRequestMiddleware)
-app.add_middleware(BodySizeLimitMiddleware, max_size=settings.GZIP_COMPRESS_LEVEL)
+app.add_middleware(BodySizeLimitMiddleware, max_size=settings.MAX_BODY_SIZE)
 app.add_middleware(RequestIDMiddleware, header_name="X-Request-ID")   # innermost
 app.add_middleware(
     GlobalRateLimitMiddleware,
     default_limit=settings.RATE_LIMIT_DEFAULT or "100/minute",
 )
 app.add_middleware(KillSwitchMiddleware, recovery_seconds=60)
-
+app.add_middleware(IdempotencyMiddleware)
 ALLOWED_ORIGINS = [
     o.strip() for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()
 ]
@@ -467,3 +482,26 @@ async def health_check(request: Request, db: AsyncSession = Depends(get_db)):
     )
 
 app.include_router(app_router, prefix="/app/v1")
+
+if __name__ == "__main__":
+    # Detect if running as a compiled Nuitka binary
+    is_compiled = "__compiled__" in globals()
+
+    if is_compiled:
+        # Pass app instance directly for Nuitka binary
+        uvicorn.run(
+            app,
+            host=settings.LISTEN_IP,
+            port=settings.PORT,
+            reload=False,
+            workers=settings.WORKER or 3,
+        )
+    else:
+        # Keep original string syntax for normal development with reload/workers
+        uvicorn.run(
+            "main:app",
+            host=settings.LISTEN_IP,
+            port=settings.PORT,
+            reload=settings.AUTO_RELOAD,
+            workers=settings.WORKER,
+        )

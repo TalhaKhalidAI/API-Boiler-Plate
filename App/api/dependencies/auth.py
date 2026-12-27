@@ -28,7 +28,7 @@ from App.core.settings import settings
 from App.core.Connector import get_db
 from App.repository.UserRepository import UserRepository
 from App.core.LoggingInit import get_core_logger
-from App.core import token_store
+from App.store import token_store
 logger = get_core_logger(__name__)
 
 # ============================================================================
@@ -245,6 +245,18 @@ async def _validate_token_payload(payload: Dict[str, Any]) -> None:
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    user_id = payload.get("user_id")
+    iat = payload.get("iat")
+    if user_id and iat:
+        cutoff = await token_store.get_user_revocation_cutoff(user_id)
+        if cutoff and iat < cutoff:
+            logger.warning(f"Token revoked by user-level session revocation: user={user_id}")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session has been revoked",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
 def _user_dict(user, payload: Dict[str, Any]) -> Dict[str, Any]:
     """Build the auth context dictionary returned to route handlers."""
     return {
@@ -259,6 +271,9 @@ def _user_dict(user, payload: Dict[str, Any]) -> Dict[str, Any]:
         "token_type": payload.get("type"),
         "token_purpose": payload.get("purpose"),
         "types": payload.get("types"),
+        "mfa_enabled": user.mfa_enabled,
+        "mfa_method": getattr(user, "mfa_method", None),
+        "jti": payload.get("jti"),
     }
 
 
@@ -348,14 +363,17 @@ async def get_current_user(
     user = await repo.get_by_id(payload["user_id"])
 
     if not user:
-        logger.warning(f"User not found for ID: {payload['user_id']}")
+        logger.warning(f"User not found for ID in token: {payload['user_id']}")
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="User not found",
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authenticated user no longer exists",
         )
 
     if user.is_deleted:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Account has been deleted",
+        )
 
     if user.disabled or not user.is_active:
         logger.warning(f"Inactive user tried to authenticate: {user.id}")
@@ -488,9 +506,9 @@ def validate_password_strength(password: str) -> bool:
 # Refresh token flow
 # ============================================================================
 def create_refresh_token(data: Dict[str, Any], family_id: str) -> str:
-    """Create a refresh token with a 7-day expiry."""
+    """Create a refresh token with TTL configured via REFRESH_TOKEN_TTL_SECONDS."""
     to_encode = data.copy()
-    expire = datetime.now(timezone.utc) + timedelta(days=7)
+    expire = datetime.now(timezone.utc) + timedelta(seconds=settings.REFRESH_TOKEN_TTL_SECONDS)
 
     to_encode.update({
         "exp": expire,
@@ -524,22 +542,45 @@ async def refresh_access_token(refresh_token_value: str, db: AsyncSession) -> Op
     if not jti:
         return None
 
+    # RT-04: Reuse detection revokes the entire family
     if await token_store.is_refresh_revoked(jti):
         logger.warning(f"Refresh token reuse detected: jti={jti}")
+        family_id = payload.get("family")
+        user_id = payload.get("user_id")
+        if not family_id:
+            rev_meta = await token_store.get_revoked_refresh_meta(jti)
+            if rev_meta:
+                family_id = rev_meta.get("family_id")
+                user_id = rev_meta.get("user_id") or user_id
+        if family_id:
+            await token_store.revoke_family(family_id, user_id=user_id)
         return None
 
-    data = await token_store.consume_refresh(jti)
-    if not data:
+    # RT-06: Pre-validate in Redis before consuming so DB failure does not burn the token
+    refresh_meta = await token_store.get_refresh(jti)
+    if not refresh_meta:
         return None
 
-    user_id = data.get("user_id")
-    family_id = data.get("family_id")
+    user_id = refresh_meta.get("user_id")
+    family_id = refresh_meta.get("family_id")
     if not user_id:
         return None
 
     repo = UserRepository(db)
     user = await repo.get_by_id(user_id)
     if not user:
+        return None
+
+    # RT-05: Ensure deleted, disabled, or inactive users cannot refresh tokens
+    if user.is_deleted or user.disabled or not user.is_active:
+        logger.warning(f"Refresh attempted for inactive/disabled/deleted user: {user.id}")
+        if family_id:
+            await token_store.revoke_family(family_id, user_id=user_id)
+        return None
+
+    # Consume the old token now that DB checks have succeeded
+    data = await token_store.consume_refresh(jti)
+    if not data:
         return None
 
     access_token = create_access_token(

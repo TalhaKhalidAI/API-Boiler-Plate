@@ -7,7 +7,7 @@ from App.core.settings import settings
 
 logger = get_core_logger(__name__)
 
-MAX_DECOMPRESSED_SIZE = settings.MAX_DECOMPRESSED_BODY_SIZE
+MAX_DECOMPRESSED_SIZE = min(settings.MAX_BODY_SIZE, settings.MAX_DECOMPRESSED_BODY_SIZE)
 
 
 async def _send_json(send, status_code: int, payload: dict):

@@ -17,7 +17,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from App.core.LoggingInit import get_core_logger
 from App.core.settings import settings
 from App.core.Connector import get_db
-from App.core.exceptions import UserNotFoundError, DomainError
+from App.core.exceptions import UserNotFoundError, DomainError, InfrastructureError
 from App.schemas.AuthScheema import TokenResponse, UserResponse
 from App.services.user_service import UserService
 from App.api.dependencies.auth import (
@@ -97,6 +97,13 @@ async def refresh_token(
 
     except HTTPException:
         raise
+    except InfrastructureError as e:
+        logger.exception("Refresh infrastructure error")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication service is temporarily unavailable. Please try again later.",
+            headers={"Retry-After": "30"},
+        )
     except SQLAlchemyError:
         logger.exception("Refresh DB error")
         raise HTTPException(
