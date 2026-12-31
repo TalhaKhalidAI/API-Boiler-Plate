@@ -46,6 +46,7 @@ class Database:
 
             async with self._engine.begin() as conn:
                 await conn.run_sync(Base.metadata.create_all)
+                await self._ensure_sqlite_user_columns(conn)
                 await conn.execute(text("SELECT 1"))
 
             self._session_factory = async_sessionmaker(
@@ -67,6 +68,39 @@ class Database:
             self._connection_error = str(e)
             logger.error(f"Database error: {e}")
             raise InfrastructureError(f"Database connection failed: {e}") from e
+
+    @staticmethod
+    async def _ensure_sqlite_user_columns(conn) -> None:
+        """Safely add new columns to an existing SQLite users table without data loss."""
+        info = await conn.execute(text("PRAGMA table_info(users)"))
+        existing_cols = {row[1] for row in info.fetchall()}
+        if not existing_cols:
+            return
+
+        migrations = [
+            ("name", "ALTER TABLE users ADD COLUMN name VARCHAR(100) NOT NULL DEFAULT ''"),
+            ("profile_pic", "ALTER TABLE users ADD COLUMN profile_pic VARCHAR(500)"),
+            ("created_at", "ALTER TABLE users ADD COLUMN created_at DATETIME"),
+            ("updated_at", "ALTER TABLE users ADD COLUMN updated_at DATETIME"),
+            ("permissions", "ALTER TABLE users ADD COLUMN permissions JSON DEFAULT '{}'"),
+            ("mfa_enabled", "ALTER TABLE users ADD COLUMN mfa_enabled BOOLEAN NOT NULL DEFAULT 0"),
+            ("mfa_secret_encrypted", "ALTER TABLE users ADD COLUMN mfa_secret_encrypted VARCHAR(500)"),
+            ("mfa_method", "ALTER TABLE users ADD COLUMN mfa_method VARCHAR(20)"),
+        ]
+        added_name = False
+        added_created_at = False
+        for col, ddl in migrations:
+            if col not in existing_cols:
+                await conn.execute(text(ddl))
+                if col == "name":
+                    added_name = True
+                elif col == "created_at":
+                    added_created_at = True
+        if added_created_at:
+            await conn.execute(text("UPDATE users SET created_at = CURRENT_TIMESTAMP WHERE created_at IS NULL"))
+        if added_name and "username" in existing_cols:
+            fallback = "COALESCE(full_name, username, email, 'user')" if "full_name" in existing_cols else "COALESCE(username, email, 'user')"
+            await conn.execute(text(f"UPDATE users SET name = {fallback} WHERE name = '' OR name IS NULL"))
 
     async def disconnect(self) -> None:
         if self._engine:
