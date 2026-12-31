@@ -40,3 +40,8 @@ logs
 *.key
 *.csr
 keys
+.aider.tags.cache.v4**
+.env.**
+.env copy
+.venv**
+.pytest_cache**

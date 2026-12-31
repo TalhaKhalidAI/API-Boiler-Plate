@@ -1,85 +1,59 @@
- # FastAPI User Authentication & Management System
+# API Boilerplate (SQLite + Auth + MFA + Email OTP + RBAC)
 
-A production-ready FastAPI boilerplate with SQLite database, JWT authentication, and role-based access control.
-
-## Made by Talha Khalid
+A production-ready FastAPI boilerplate with **async SQLite (`sqlite+aiosqlite`)**, **Redis-backed JWT refresh rotation & blocklisting**, **MFA (TOTP & Email OTP)**, **granular RBAC permissions**, and **security middleware**.
 
 ## Features
 
-### Authentication
-- JWT-based authentication with Argon2 password hashing
-- Login/Signup with email validation
-- Password strength validation (uppercase, lowercase, digit, special character)
-- Token-based session management
+### Authentication & Session Security
+- JWT access tokens (with `jti`) + refresh tokens (with `jti` + `family`)
+- Argon2 password hashing (`MEMORY_COST`, `PARALLELISM`, `HASH_LENGTH`, `SALT_LENGTH`)
+- Redis-based refresh token rotation, reuse detection, and per-session / logout-everywhere revocation
+- Server-side access token blocklisting on logout
+- Optional `cookie_login=true` mode setting HttpOnly `CSO` & `refresh_token` cookies
 
-### User Management
-- User registration and login
-- Profile viewing and editing
-- Password change and reset (admin can reset any user password)
-- Account activation/deactivation
-- Soft delete with restore capability
+### Multi-Factor Authentication (MFA) & Email OTP
+- TOTP Authenticator app enrollment (`POST /app/v1/mfa/enroll/start`, `POST /app/v1/mfa/enroll/verify`) with encrypted secrets (`mfa_crypto.py`)
+- Email-based MFA & step-up OTPs (`POST /app/v1/mfa/send_generic_otp`)
+- Standalone Email OTP send/verify (`POST /app/v1/email_otp/send`, `POST /app/v1/email_otp/verify`)
 
-### Role-Based Access Control
-- **Admin Role**: Full access to all user data and management
-- **User Role**: Limited to own profile management
+### User Management & Granular RBAC
+- User CRUD, activation/deactivation, soft delete & restore, password change & admin reset
+- Sole Admin & promoted manager RBAC (`App/models/Permissions.py`) with per-user permission assignment, bulk assignment, and referred-account scoping
+- Short-lived temporary recovery tokens (`POST /app/v1/admin/account/temp_token/{user_id}`)
 
-### Security
-- Password hashing with Argon2
-- JWT tokens with configurable expiration
-- Role-based authorization
-- Input validation with Pydantic
-- SQL injection protection via SQLAlchemy
+### Operational & Security Middleware
+- Async SQLite via `sqlite+aiosqlite` (`App/core/Connector.py`) with automatic table creation on startup
+- Global rate limiting, emergency manual & auto-kill switch (`/health`, `/reset-kill-switch`), request ID tracking, body-size limit, idempotency middleware, and optional GZip request/response middleware
 
-## Tech Stack
+---
 
-- **Framework**: FastAPI
-- **Database**: SQLite (via SQLAlchemy)
-- **Authentication**: JWT with Argon2 password hashing
-- **Validation**: Pydantic v2
-- **Rate Limiting**: SlowAPI
-- **Logging**: Python logging
+## Quick Start
 
-## Installation
-
-### 1. Clone the repository
+### 1. Create virtual environment & install dependencies
 ```bash
-git clone https://github.com/iot-Noob/API-Boiler-Plate.git
-cd API-Boiler-Plate
-```
-
-### 2. Create virtual environment
-```bash
-python -m venv venv
-source venv/bin/activate  # Linux/Mac
-# or
-venv\Scripts\activate  # Windows
-```
-
-### 3. Install dependencies
-```bash
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 4. Configure environment
-Edit the `.env` file with your settings:
-
+### 2. Configure `.env`
 ```env
-# Security (REQUIRED)
+# Security (REQUIRED, min 32 chars)
 SECRET_KEY=your-secret-key-here-min-32-chars-long!
 ALGORITHM=HS256
-ACCESS_TOKEN_EXPIRE_MINUTES=790
+ACCESS_TOKEN_EXPIRE_MINUTES=15
+REFRESH_TOKEN_TTL_SECONDS=604800
 
-# Database
+# SQLite Database
 SQLITE_DATABASE_URL=sqlite:///./app.db
 
-# Logging
-LOG_FILEPATH=./logs/
+# Redis
+REDIS_URL=redis://127.0.0.1:6379/0
 
-# Rate Limiting
-RATE_LIMIT_DEFAULT=100/minute
-
-# Maintenance
-KILL_SWITCH_ENABLED=false
+# Admin Seed
+ADMIN_USERNAME=admin
+ADMIN_EMAIL=admin@example.com
+ADMIN_PASSWORD=Admin@123
 
 # Argon2 Hashing
 MEMORY_COST=65536
@@ -87,182 +61,88 @@ PARALLELISM=2
 HASH_LENGTH=32
 SALT_LENGTH=16
 
-# Admin User (REQUIRED)
-ADMIN_USERNAME=admin
-ADMIN_EMAIL=admin@example.com
-ADMIN_PASSWORD=Admin@123
+# Rate Limiting & Maintenance
+RATE_LIMIT_DEFAULT=100/minute
+KILL_SWITCH_ENABLED=false
+MAX_LOGIN_ATTEMPTS=5
 
-# Environment
+# MFA & Email (optional)
+ENABLE_MFA=false
+MFA_ISSUER_NAME=API Boilerplate
+EMAIL_ENABLED=false
+EMAIL_SMTP_HOST=localhost
+EMAIL_SMTP_PORT=1025
+
+# Logging & Environment
+LOG_FILEPATH=./logs/
 ENVIRONMENT=development
 ALLOWED_ORIGINS=*
 ```
 
-### 5. Run the application
+### 3. Run the application
 ```bash
-uvicorn main:app --reload
+uvicorn main:app --reload --port 8002
 ```
 
-The API will be available at `http://localhost:8000`
+API docs are available at `http://localhost:8002/docs` and `http://localhost:8002/redoc`.
 
-## API Endpoints
+---
 
-### Authentication
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| POST | `/app/v1/users/signup` | Register new user |
-| POST | `/app/v1/users/login` | Login and get token |
-
-### User Management
-| Method | Endpoint | Description | Access |
-|--------|----------|-------------|--------|
-| GET | `/app/v1/users/me` | Get current user profile | User |
-| GET | `/app/v1/users/` | List all users | Admin |
-| GET | `/app/v1/users/{id}` | Get user by ID | User (own), Admin (any) |
-| PUT | `/app/v1/users/{id}` | Update user | User (own), Admin (any) |
-| DELETE | `/app/v1/users/{id}` | Delete user | User (own), Admin (any) |
-| POST | `/app/v1/users/change-password` | Change own password | User |
-| POST | `/app/v1/users/{id}/reset-password` | Reset user password | Admin |
-| POST | `/app/v1/users/{id}/activate` | Activate user | Admin |
-| POST | `/app/v1/users/{id}/deactivate` | Deactivate user | Admin |
-| GET | `/app/v1/users/deleted/list` | List deleted users | Admin |
-| POST | `/app/v1/users/{id}/restore` | Restore deleted user | Admin |
+## API Endpoints Overview
 
 ### System
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| GET | `/health` | Health check |
+| GET | `/health` | DB, Redis, and auto-kill health check |
+| POST | `/reset-kill-switch` | Reset automatic safety kill switch (Admin) |
 
-## Usage Examples
+### Auth (`/app/v1/auth`)
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| POST | `/app/v1/auth/signup` | Register a new user |
+| POST | `/app/v1/auth/login` | Login (supports `cookie_login` & MFA challenge) |
+| POST | `/app/v1/auth/refresh` | Rotate refresh token & issue new access token |
+| POST | `/app/v1/auth/logout` | Revoke access token & refresh family (`logout_everywhere`) |
 
-### 1. Register a new user
+### Users (`/app/v1/users`)
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/app/v1/users/me` | Get current user profile |
+| GET | `/app/v1/users/` | List active users |
+| GET | `/app/v1/users/deleted/list` | List soft-deleted users |
+| GET | `/app/v1/users/{user_id}` | Get user by ID |
+| PUT | `/app/v1/users/{user_id}` | Update user |
+| DELETE | `/app/v1/users/{user_id}` | Soft or hard delete user |
+| POST | `/app/v1/users/{user_id}/restore` | Restore soft-deleted user |
+| POST | `/app/v1/users/{user_id}/activate` | Activate user |
+| POST | `/app/v1/users/{user_id}/deactivate` | Deactivate user |
+| POST | `/app/v1/users/change-password` | Change own password |
+| POST | `/app/v1/users/{user_id}/reset-password` | Admin password reset |
+
+### Admin & RBAC (`/app/v1/admin`)
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| POST | `/app/v1/admin/account/temp_token/{user_id}` | Issue short-lived temporary token (Sole Admin) |
+| GET | `/app/v1/admin/get_all_permissions` | List all available RBAC permissions |
+| POST | `/app/v1/admin/set_permissions` | Assign permissions & referred account IDs |
+| POST | `/app/v1/admin/set_permissions_bulk` | Bulk assign permissions |
+| GET | `/app/v1/admin/users/permissions` | Inspect user permissions |
+| DELETE | `/app/v1/admin/remove_permissions` | Remove permissions or referred accounts |
+
+### MFA (`/app/v1/mfa`) & Email OTP (`/app/v1/email_otp`)
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| POST | `/app/v1/mfa/enroll/start` | Start TOTP or Email MFA enrollment |
+| POST | `/app/v1/mfa/enroll/verify` | Verify & enable MFA |
+| POST | `/app/v1/mfa/disable` | Disable MFA |
+| GET | `/app/v1/mfa/status` | Get MFA status |
+| POST | `/app/v1/mfa/send_generic_otp` | Send purpose-scoped OTP |
+| POST | `/app/v1/email_otp/send` | Send standalone 6-digit email OTP |
+| POST | `/app/v1/email_otp/verify` | Verify standalone email OTP |
+
+---
+
+## Running Tests
 ```bash
-curl -X POST http://localhost:8000/app/v1/users/signup \
-  -H "Content-Type: application/json" \
-  -d '{
-    "username": "johndoe",
-    "email": "john@example.com",
-    "password": "Password@123",
-    "full_name": "John Doe"
-  }'
+.venv/bin/python -m pytest test/test_permissions.py -q
 ```
-
-### 2. Login
-```bash
-curl -X POST http://localhost:8000/app/v1/users/login \
-  -H "Content-Type: application/x-www-form-urlencoded" \
-  -d "username=johndoe&password=Password@123"
-```
-
-Response:
-```json
-{
-  "access_token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
-  "token_type": "bearer",
-  "user": {
-    "id": 2,
-    "username": "johndoe",
-    "email": "john@example.com",
-    "full_name": "John Doe",
-    "user_role": "user",
-    "is_active": true,
-    "disabled": false
-  }
-}
-```
-
-### 3. Get current user profile
-```bash
-curl -X GET http://localhost:8000/app/v1/users/me \
-  -H "Authorization: Bearer YOUR_ACCESS_TOKEN"
-```
-
-### 4. Update own profile
-```bash
-curl -X PUT http://localhost:8000/app/v1/users/2 \
-  -H "Authorization: Bearer YOUR_ACCESS_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "email": "newemail@example.com",
-    "full_name": "John Updated"
-  }'
-```
-
-### 5. Admin - List all users
-```bash
-curl -X GET http://localhost:8000/app/v1/users/ \
-  -H "Authorization: Bearer ADMIN_ACCESS_TOKEN"
-```
-
-### 6. Admin - Reset user password
-```bash
-curl -X POST http://localhost:8000/app/v1/users/2/reset-password \
-  -H "Authorization: Bearer ADMIN_ACCESS_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "new_password": "NewPass@123"
-  }'
-```
-
-## Project Structure
-
-```
-GptMobal/
-├── App/
-│   ├── api/
-│   │   ├── dependencies/
-│   │   │   ├── auth.py          # JWT & password utilities
-│   │   │   └── sqlite_connector.py
-│   │   └── v1/
-│   │       ├── Users.py         # User endpoints
-│   │       └── langChainsRoutes.py
-│   ├── core/
-│   │   ├── settings.py          # Configuration
-│   │   └── LoggingInit.py
-│   ├── models/
-│   │   └── userModels.py        # Pydantic models
-│   ├── repository/
-│   │   └── userRepository.py    # Database operations
-│   └── schemas/
-│       └── userSchemas.py
-├── main.py                      # Application entry point
-├── .env                         # Environment variables
-└── app.db                       # SQLite database (auto-created)
-```
-
-## Environment Variables
-
-| Variable | Required | Default | Description |
-|----------|----------|---------|-------------|
-| SECRET_KEY | Yes | - | JWT secret key (min 32 chars) |
-| ALGORITHM | Yes | HS256 | JWT algorithm |
-| ACCESS_TOKEN_EXPIRE_MINUTES | Yes | 790 | Token expiry time |
-| SQLITE_DATABASE_URL | Yes | sqlite:///./app.db | Database URL |
-| LOG_FILEPATH | Yes | ./logs/ | Logs directory |
-| RATE_LIMIT_DEFAULT | Yes | 100/minute | Rate limit |
-| KILL_SWITCH_ENABLED | No | false | Maintenance mode |
-| MEMORY_COST | Yes | 65536 | Argon2 memory cost |
-| PARALLELISM | Yes | 2 | Argon2 parallelism |
-| HASH_LENGTH | Yes | 32 | Argon2 hash length |
-| SALT_LENGTH | Yes | 16 | Argon2 salt length |
-| ADMIN_USERNAME | Yes | admin | Default admin username |
-| ADMIN_EMAIL | Yes | admin@example.com | Default admin email |
-| ADMIN_PASSWORD | Yes | Admin@123 | Default admin password |
-| ENVIRONMENT | No | development | Environment mode |
-| ALLOWED_ORIGINS | No | * | CORS origins |
-
-## Production Deployment
-
-1. Set `ENVIRONMENT=production` in `.env`
-2. Set a strong `SECRET_KEY` (generate a random 64+ character string)
-3. Configure `ALLOWED_ORIGINS` with your frontend domain
-4. Use a production-grade database (PostgreSQL recommended)
-5. Enable HTTPS/SSL
-6. Configure proper CORS settings
-
-## License
-
-MIT License
-
-## Author
-
-**Talha Khalid**

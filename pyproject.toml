@@ -1,0 +1,19 @@
+[project]
+name = "api-boiler-plate"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Talha Khalid", email = "talhakhalid2018@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "python-jose[cryptography]>=3.5.0",
+]
+
+[project.scripts]
+api-boiler-plate = "api_boiler_plate:main"
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
